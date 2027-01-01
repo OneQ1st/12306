@@ -33,7 +33,8 @@ def session_key(user):
 
 def empty_state():
     return dict(status='pending', checked_at=None, last_valid_at=None,
-                first_invalid_at=None, last_error_at=None, reason='', interval_seconds=INTERVAL_SECONDS)
+                first_invalid_at=None, last_error_at=None, reason='', interval_seconds=INTERVAL_SECONDS,
+                last_refreshed_at=None, refresh_count=0)
 
 
 def parse_state(value):
@@ -53,31 +54,9 @@ async def get_state(db, user):
 
 
 async def probe(raw_session):
-    """Return valid/invalid/unknown without changing authentication or placing orders."""
-    if not raw_session:
-        return 'invalid', '本地会话为空'
-    try:
-        data = json.loads(raw_session)
-        cookies = data.get('cookies', data)
-        if not isinstance(cookies, dict) or not cookies:
-            return 'unknown', '本地会话格式异常'
-        async with httpx.AsyncClient(cookies=cookies, headers=LoginService.HEADERS,
-                                     verify=True, follow_redirects=True, timeout=20) as client:
-            response = await client.post(LoginService.USER_INFO_URL, data={'_json_att': ''})
-            response.raise_for_status()
-            path = response.url.path.rstrip('/')
-            if path in ('/otn/passport', '/otn/login/init') or 'login.html' in path:
-                return 'invalid', '12306 重定向至登录页'
-            result = response.json()
-            if isinstance(result, dict):
-                if result.get('status') is False:
-                    return 'invalid', '12306 明确返回未登录状态'
-                if result.get('status') is True and isinstance(result.get('data'), dict) and result['data']:
-                    return 'valid', '12306 用户信息验证成功'
-            return 'unknown', '上游响应未明确确认登录状态'
-    except Exception:
-        # No response bodies, URLs, cookie values, usernames or raw exceptions in logs.
-        return 'unknown', '网络或上游响应异常，保留最后已知登录状态'
+    """Verify and, only when needed, recover OTN via an existing Passport session."""
+    from .session_recovery import inspect_session
+    return await inspect_session(raw_session)
 
 
 async def send_alert(config, state):
@@ -105,7 +84,10 @@ async def check_user(uid):
         if not user or not user.is_active or not user.session_data:
             return
         raw, generation = user.session_data, session_key(user)
-    status, reason = await probe(raw)
+    observation = await probe(raw)
+    status, reason = observation
+    candidate = getattr(observation, 'session_data', None) if status == 'valid' else None
+    recovered = getattr(observation, 'refreshed', False)
     stamp = now_iso()
     should_alert = False
     async with AsyncSessionLocal() as db:
@@ -113,9 +95,11 @@ async def check_user(uid):
         if not user or not user.is_active or session_key(user) != generation:
             return  # A late response must not overwrite a newer login/logout.
         # Conditional UPDATE takes the SQLite write lock and rechecks the session snapshot.
+        changes = {'is_logged_in': (status == 'valid') if status != 'unknown' else User.is_logged_in}
+        if candidate:
+            changes['session_data'] = candidate
         result = await db.execute(update(User).where(User.id == uid, User.is_active == True,
-            User.session_data == raw, User.login_time == user.login_time).values(
-                is_logged_in=(status == 'valid') if status != 'unknown' else User.is_logged_in))
+            User.session_data == raw, User.login_time == user.login_time).values(**changes))
         if result.rowcount != 1:
             await db.rollback()
             return
@@ -127,6 +111,13 @@ async def check_user(uid):
         state.update(status=status, checked_at=stamp, reason=reason)
         if status == 'valid':
             state['last_valid_at'] = stamp
+            if candidate:
+                user.session_data = candidate
+                generation = session_key(user)
+                state['_session_key'] = generation
+            if recovered:
+                state['last_refreshed_at'] = stamp
+                state['refresh_count'] = int(state.get('refresh_count', 0)) + 1
         elif status == 'invalid':
             if not state.get('first_invalid_at'):
                 state['first_invalid_at'] = stamp
@@ -158,6 +149,12 @@ async def check_user(uid):
                 row.value = json.dumps(latest, ensure_ascii=False)
                 await db.commit()
     logger.info('会话监控完成：状态=%s', status)
+
+
+async def refresh_user(uid):
+    """Serialize manual recovery with periodic checks within the single backend."""
+    async with _lock:
+        await check_user(uid)
 
 
 async def run_checks():

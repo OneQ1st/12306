@@ -14,12 +14,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.sql.dml import Update
 
 from backend.app.core.database import Base
 from backend.app.models.config import SystemConfig
 from backend.app.models.user import User
 from backend.app.services import session_monitor as monitor
+from backend.app.services import session_recovery as recovery
+from backend.app.services.session_recovery import Observation
 
 
 class SessionMonitorTests(unittest.IsolatedAsyncioTestCase):
@@ -58,8 +61,8 @@ class SessionMonitorTests(unittest.IsolatedAsyncioTestCase):
                 SystemConfig.key == f'session_monitor:{self.uid}'))
             return user, json.loads(row.value) if row else None
 
-    async def check(self, status, stamp='2027-01-01T01:00:00+00:00'):
-        self.probe.return_value = (status, f'fixture-{status}')
+    async def check(self, status, stamp='2027-01-01T01:00:00+00:00', *, observation=None):
+        self.probe.return_value = observation if observation is not None else (status, f'fixture-{status}')
         self.clock.return_value = stamp
         await monitor.check_user(self.uid)
         return await self.read()
@@ -193,6 +196,144 @@ class SessionMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state)
         self.alert.assert_not_awaited()
 
+    async def test_valid_candidate_is_persisted_with_matching_state_key(self):
+        candidate = json.dumps({'cookies': {'fixture_cookie': 'rotated-session'},
+                                'apptk': 'verified-ticket', 'is_logged_in': True})
+        original, _ = await self.read()
+        user, state = await self.check('valid', observation=Observation(
+            'valid', 'verified rotation', session_data=candidate))
+        self.assertEqual(user.session_data, candidate)
+        self.assertEqual(user.login_time, original.login_time)
+        self.assertTrue(user.is_logged_in)
+        self.assertNotEqual(monitor.session_key(user), self.generation)
+        self.assertEqual(state['_session_key'], monitor.session_key(user))
+        self.assertEqual(state['refresh_count'], 0)
+        self.assertIsNone(state['last_refreshed_at'])
+        async with self.factory() as db:
+            persisted = await db.get(User, self.uid)
+            public = await monitor.get_state(db, persisted)
+        self.assertEqual(public['status'], 'valid')
+        self.assertEqual(public['last_valid_at'], self.clock.return_value)
+        # A following observation must use the committed cookies and retain history.
+        _, following = await self.check('unknown', '2027-01-01T02:00:00+00:00')
+        self.probe.assert_awaited_with(candidate)
+        self.assertEqual(following['_session_key'], state['_session_key'])
+        self.assertEqual(following['last_valid_at'], state['last_valid_at'])
+        self.alert.assert_not_awaited()
+
+    async def test_cookie_rotation_preserves_invalid_error_and_alert_history(self):
+        await self.check('valid')
+        _, invalid = await self.check('invalid', '2027-01-01T02:00:00+00:00')
+        _, unknown = await self.check('unknown', '2027-01-01T03:00:00+00:00')
+        candidate = json.dumps({'cookies': {'fixture_cookie': 'rotated-session'}})
+        user, rotated = await self.check('valid', '2027-01-01T04:00:00+00:00',
+            observation=Observation('valid', 'cookie rotation', candidate))
+        self.assertEqual(user.session_data, candidate)
+        self.assertEqual(rotated['_session_key'], monitor.session_key(user))
+        for key in ('first_invalid_at', '_alert_attempted_at', '_alert_result', 'last_error_at'):
+            self.assertEqual(rotated[key], unknown[key], key)
+        self.assertEqual(rotated['last_valid_at'], self.clock.return_value)
+        self.assertEqual(rotated['refresh_count'], 0)
+        self.assertIsNone(rotated['last_refreshed_at'])
+        _, following = await self.check('unknown', '2027-01-01T05:00:00+00:00')
+        self.assertEqual(following['last_valid_at'], rotated['last_valid_at'])
+        self.assertEqual(following['first_invalid_at'], invalid['first_invalid_at'])
+        await self.check('invalid', '2027-01-01T06:00:00+00:00')
+        self.alert.assert_awaited_once()
+
+    async def test_recovery_counts_persist_without_login_time_change_or_alert(self):
+        original, valid = await self.check('valid')
+        _, unknown = await self.check('unknown', '2027-01-01T02:00:00+00:00')
+        for count in (1, 2):
+            candidate = json.dumps({'cookies': {'fixture_cookie': f'recovered-{count}'}})
+            stamp = f'2027-01-01T0{count + 2}:00:00+00:00'
+            user, state = await self.check('valid', stamp, observation=Observation(
+                'valid', 'recovered and verified', candidate, refreshed=True))
+            self.assertEqual(user.session_data, candidate)
+            self.assertEqual(user.login_time, original.login_time)
+            self.assertTrue(user.is_logged_in)
+            self.assertEqual(state['_session_key'], monitor.session_key(user))
+            self.assertEqual(state['refresh_count'], count)
+            self.assertEqual(state['last_refreshed_at'], stamp)
+            self.assertEqual(state['last_valid_at'], stamp)
+            self.assertEqual(state['last_error_at'], unknown['last_error_at'])
+            self.assertIsNone(state['first_invalid_at'])
+            self.assertNotIn('_alert_attempted_at', state)
+            async with self.factory() as db:
+                public = await monitor.get_state(db, await db.get(User, self.uid))
+            self.assertEqual(public['refresh_count'], count)
+            self.assertEqual(public['last_refreshed_at'], stamp)
+        self.assertNotEqual(state['last_valid_at'], valid['last_valid_at'])
+        _, unchanged = await self.check('valid', '2027-01-01T05:00:00+00:00')
+        self.assertEqual(unchanged['refresh_count'], 2)
+        self.assertEqual(unchanged['last_refreshed_at'], state['last_refreshed_at'])
+        self.alert.assert_not_awaited()
+
+    async def test_session_replaced_during_candidate_probe_discards_old_cookies(self):
+        _, prior = await self.check('valid')
+        started, finish = asyncio.Event(), asyncio.Event()
+        candidate = json.dumps({'cookies': {'fixture_cookie': 'stale-recovered'}})
+
+        async def delayed_probe(raw):
+            self.assertEqual(raw, self.raw)
+            started.set()
+            await finish.wait()
+            return Observation('valid', 'late recovery', candidate, refreshed=True)
+
+        self.probe.side_effect = delayed_probe
+        task = asyncio.create_task(monitor.check_user(self.uid))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            generation = await self.replace_session()
+            replacement, _ = await self.read()
+            finish.set()
+            await asyncio.wait_for(task, timeout=5)
+        finally:
+            finish.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        user, state = await self.read()
+        self.assertEqual(user.session_data, replacement.session_data)
+        self.assertNotEqual(user.session_data, candidate)
+        self.assertEqual(user.login_time, replacement.login_time)
+        self.assertEqual(monitor.session_key(user), generation)
+        self.assertTrue(user.is_logged_in)
+        self.assertEqual(state, prior)
+        async with self.factory() as db:
+            public = await monitor.get_state(db, await db.get(User, self.uid))
+        self.assertEqual(public, monitor.empty_state())
+        self.alert.assert_not_awaited()
+
+    async def test_conditional_update_rejects_candidate_if_session_changes_after_read(self):
+        _, prior = await self.check('valid')
+        candidate = json.dumps({'cookies': {'fixture_cookie': 'stale-candidate'}})
+        self.probe.return_value = Observation('valid', 'late recovery', candidate, refreshed=True)
+        execute = AsyncSession.execute
+        replacements = []
+        update_counts = []
+
+        async def execute_with_replacement(db, statement, *args, **kwargs):
+            if isinstance(statement, Update) and statement.table.name == User.__tablename__:
+                # Simulate a login after check_user's second snapshot, just before its CAS.
+                if not replacements:
+                    replacements.append(await self.replace_session())
+                result = await execute(db, statement, *args, **kwargs)
+                update_counts.append(result.rowcount)
+                return result
+            return await execute(db, statement, *args, **kwargs)
+
+        with patch.object(AsyncSession, 'execute', new=execute_with_replacement):
+            await monitor.check_user(self.uid)
+        user, state = await self.read()
+        self.assertEqual(update_counts, [0])
+        self.assertEqual(monitor.session_key(user), replacements[0])
+        self.assertEqual(json.loads(user.session_data)['cookies']['fixture_cookie'], 'new-session')
+        self.assertEqual(user.login_time, datetime(2027, 1, 1, 1))
+        self.assertTrue(user.is_logged_in)
+        self.assertEqual(state, prior)
+        self.alert.assert_not_awaited()
+
     async def test_get_state_only_exposes_public_fields(self):
         await self.check('invalid')
         async with self.factory() as db:
@@ -224,22 +365,40 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         def client_factory(**kwargs):
             return real_client(transport=httpx.MockTransport(transport_handler), **kwargs)
 
-        with patch.object(monitor.httpx, 'AsyncClient', side_effect=client_factory):
+        with patch.object(recovery.httpx, 'AsyncClient', side_effect=client_factory):
             result = await monitor.probe(json.dumps({'cookies': {'fixture_cookie': 'offline-value'}}))
         self.assertGreaterEqual(len(requests), 1)
         self.assertEqual(requests[0].method, 'POST')
         self.assertEqual(str(requests[0].url), monitor.LoginService.USER_INFO_URL)
         return result
 
-    async def test_explicit_passport_redirect_is_invalid(self):
+    async def test_probe_delegates_and_preserves_observation_attributes(self):
+        raw = json.dumps({'cookies': {'fixture_cookie': 'offline-value'}})
+        expected = Observation('valid', 'verified', raw, refreshed=True)
+        with patch.object(recovery, 'inspect_session', new_callable=AsyncMock,
+                          return_value=expected) as inspect:
+            observed = await monitor.probe(raw)
+        inspect.assert_awaited_once_with(raw)
+        self.assertIs(observed, expected)
+        self.assertEqual(tuple(observed), ('valid', 'verified'))
+        self.assertEqual(observed.session_data, raw)
+        self.assertTrue(observed.refreshed)
+
+    async def test_explicit_passport_redirect_is_invalid_after_passport_reject(self):
+        paths = []
+
         def respond(request):
-            if request.url.path == '/otn/passport':
-                return httpx.Response(200, text='<html>login</html>')
+            paths.append(str(request.url))
+            if str(request.url) == monitor.LoginService.UAMTK_URL:
+                return httpx.Response(200, json={'result_code': 1})
             return httpx.Response(302, headers={'location': '/otn/passport'})
 
-        status, reason = await self.exercise(respond)
-        self.assertEqual(status, 'invalid')
-        self.assertIn('登录页', reason)
+        observed = await self.exercise(respond)
+        self.assertEqual(observed.status, 'invalid')
+        self.assertIn('Passport', observed.reason)
+        self.assertIsNone(observed.session_data)
+        self.assertFalse(observed.refreshed)
+        self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
 
     async def test_generic_html_is_unknown_not_invalid(self):
         status, _ = await self.exercise(lambda request: httpx.Response(
@@ -253,9 +412,38 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.exercise(respond)
         self.assertEqual(status, 'unknown')
 
-    async def test_explicit_json_false_is_invalid(self):
-        status, _ = await self.exercise(lambda request: httpx.Response(200, json={'status': False}))
-        self.assertEqual(status, 'invalid')
+    async def test_explicit_json_false_is_invalid_after_passport_reject(self):
+        paths = []
+
+        def respond(request):
+            paths.append(str(request.url))
+            if str(request.url) == monitor.LoginService.UAMTK_URL:
+                return httpx.Response(200, json={'result_code': '1'})
+            return httpx.Response(200, json={'status': False})
+
+        observed = await self.exercise(respond)
+        self.assertEqual(observed.status, 'invalid')
+        self.assertIsNone(observed.session_data)
+        self.assertFalse(observed.refreshed)
+        self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
+
+    async def test_otn_invalid_with_ambiguous_passport_response_is_unknown(self):
+        for payload in ({}, {'status': False}, {'result_code': None},
+                        {'result_code': False}, {'result_code': 'unexpected'}, []):
+            with self.subTest(passport=payload):
+                paths = []
+
+                def respond(request):
+                    paths.append(str(request.url))
+                    if str(request.url) == monitor.LoginService.UAMTK_URL:
+                        return httpx.Response(200, json=payload)
+                    return httpx.Response(200, json={'status': False})
+
+                observed = await self.exercise(respond)
+                self.assertEqual(observed.status, 'unknown')
+                self.assertIsNone(observed.session_data)
+                self.assertFalse(observed.refreshed)
+                self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
 
     async def test_nonempty_authenticated_json_is_valid(self):
         status, _ = await self.exercise(lambda request: httpx.Response(

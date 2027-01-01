@@ -58,9 +58,21 @@ async def _load_user_passengers_from_session(user: User) -> ResponseBase[List[Pa
 
 
 @router.get("/me/passengers", response_model=ResponseBase[List[PassengerInfo]])
-async def get_my_passengers(current_user: User = Depends(get_current_user)):
-    """获取当前登录用户乘车人列表"""
-    return await _load_user_passengers_from_session(current_user)
+async def get_my_passengers(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取乘车人；明确业务会话失效时只恢复并重试一次只读请求。"""
+    response = await _load_user_passengers_from_session(current_user)
+    if not response.success and any(word in response.message for word in ('登录已失效', '登录已过期', '未登录')):
+        from ..services.session_monitor import refresh_user
+        uid = current_user.id
+        await db.rollback()  # Release the request's SQLite read transaction first.
+        await refresh_user(uid)
+        await db.refresh(current_user)
+        if current_user.is_logged_in:
+            return await _load_user_passengers_from_session(current_user)
+    return response
 
 @router.get("/{user_id}/passengers", response_model=ResponseBase[List[PassengerInfo]])
 async def get_user_passengers(
