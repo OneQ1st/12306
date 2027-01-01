@@ -207,7 +207,12 @@ async def check_login_status(
                     login_service.USER_INFO_URL, data={"_json_att": ""}
                 )
                 response.raise_for_status()
-                result = response.json()
+                if response.url.path.rstrip('/') in ('/otn/passport', '/otn/login/init') or 'login.html' in response.url.path:
+                    # 明确跳到登录页才判定失效；其他HTML/网络异常仍为未验证。
+                    is_valid = False
+                    result = None
+                else:
+                    result = response.json()
                 if isinstance(result, dict):
                     if result.get("status") is False:
                         is_valid = False

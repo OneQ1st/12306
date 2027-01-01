@@ -174,8 +174,8 @@ class OrderService:
             )
             
             # 检查是否是登录页面重定向
-            if "login" in str(response.url) or "login.html" in str(response.url):
-                 return False, [], "用户登录已过期，请重新登录"
+            if response.url.path.rstrip('/') in ('/otn/passport', '/otn/login/init') or "login.html" in response.url.path:
+                return False, [], "12306 登录已失效，请返回“扫码登录”重新扫码并在 APP 确认，再添加乘车人"
 
             try:
                 data = response.json()
