@@ -654,40 +654,41 @@ def telegram_bot(title: str, content: str, config=None) -> None:
         return
     print("tg 服务启动")
 
-    if cfg.get("TG_API_HOST"):
-        url = f"{cfg.get('TG_API_HOST')}/bot{cfg.get('TG_BOT_TOKEN')}/sendMessage"
-    else:
-        url = (
-            f"https://api.telegram.org/bot{cfg.get('TG_BOT_TOKEN')}/sendMessage"
-        )
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    payload = {
-        "chat_id": str(cfg.get("TG_USER_ID")),
-        "text": f"{title}\n\n{content}",
-        "disable_web_page_preview": "true",
-    }
+    host = str(cfg.get('TG_API_HOST') or 'https://api.telegram.org').strip().rstrip('/')
+    parsed = urllib.parse.urlsplit(host)
+    if parsed.scheme != 'https' or not parsed.netloc or parsed.query or parsed.fragment or parsed.username:
+        raise ValueError('Telegram Bot API 地址须为 HTTPS 地址，且不含认证信息、查询参数或片段')
+    url = f"{host}/bot{str(cfg['TG_BOT_TOKEN']).strip()}/sendMessage"
     proxies = None
-    if cfg.get("TG_PROXY_HOST") and cfg.get("TG_PROXY_PORT"):
-        if cfg.get("TG_PROXY_AUTH") is not None and "@" not in cfg.get(
-            "TG_PROXY_HOST"
-        ):
-            cfg["TG_PROXY_HOST"] = (
-                cfg.get("TG_PROXY_AUTH")
-                + "@"
-                + cfg.get("TG_PROXY_HOST")
-            )
-        proxyStr = "http://{}:{}".format(
-            cfg.get("TG_PROXY_HOST"), cfg.get("TG_PROXY_PORT")
-        )
-        proxies = {"http": proxyStr, "https": proxyStr}
-    response = requests.post(
-        url=url, headers=headers, params=payload, proxies=proxies, timeout=15
-    ).json()
+    if cfg.get('TG_PROXY_HOST') and cfg.get('TG_PROXY_PORT'):
+        proxy_host = str(cfg['TG_PROXY_HOST'])
+        if cfg.get('TG_PROXY_AUTH') and '@' not in proxy_host:
+            proxy_host = str(cfg['TG_PROXY_AUTH']) + '@' + proxy_host
+        proxy_url = f"http://{proxy_host}:{cfg['TG_PROXY_PORT']}"
+        proxies = {'http': proxy_url, 'https': proxy_url}
 
-    if response["ok"]:
-        print("tg 推送成功！")
-    else:
-        print("tg 推送失败！")
+    # 最多4000个UTF-16单元，兼容emoji；内容放请求体而不是URL查询串。
+    text = f'{title}\n\n{content}'
+    for offset in range(0, len(text), 2000):
+        payload = {
+            'chat_id': str(cfg['TG_USER_ID']).strip(),
+            'text': text[offset:offset + 2000],
+            'disable_web_page_preview': True,
+        }
+        try:
+            response = requests.post(url=url, json=payload, proxies=proxies, timeout=(5, 15))
+            status = response.status_code
+            if status != 200:
+                raise RuntimeError(f'Telegram 推送失败（HTTP {status}），请检查 Token、Chat ID 和机器人权限')
+            result = response.json()
+        except requests.RequestException:
+            # requests异常可能携带包含Token的URL，不向日志/API传播。
+            raise RuntimeError('Telegram 连接失败或超时，请检查服务网络和 API 地址') from None
+        except ValueError:
+            raise RuntimeError('Telegram 返回非 JSON 响应，请检查 API 地址') from None
+        if not isinstance(result, dict) or result.get('ok') is not True:
+            raise RuntimeError('Telegram API 未确认投递，请检查 Token、Chat ID、/start 和机器人权限')
+    print('tg 推送成功！')
 
 
 @channel("aibotk")
@@ -1159,7 +1160,8 @@ def add_notify_function(config=None):
     # 检查通知渠道是否启用（通过ENABLE_前缀的配置项）
     def is_channel_enabled(channel_name):
         enable_key = f"ENABLE_{channel_name.upper()}"
-        return cfg.get(enable_key, True)  # 默认为启用状态
+        value = cfg.get(enable_key, True)
+        return value is True or str(value).lower() in ('true', '1')
     
     if cfg.get("BARK_PUSH") and is_channel_enabled("bark"):
         notify_function.append(partial(bark, config=cfg))
@@ -1255,14 +1257,26 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
     content += "\n\n" + one() if hitokoto != "false" else ""
 
     notify_function = add_notify_function(effective_config)
-    # partial objects have a 'func' attribute that points to the original function
-    # and the original function has __name__
-    ts = [
-        threading.Thread(target=mode, args=(title, content), name=mode.func.__name__)
-        for mode in notify_function
-    ]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
+    if not notify_function:
+        raise ValueError('请启用至少一个通知渠道并填写完整配置')
+    failures = []
+    failure_lock = threading.Lock()
+
+    def deliver(mode):
+        try:
+            mode(title, content)
+        except Exception:
+            # 不输出第三方异常，避免泄露Token；向调用方传递失败状态。
+            with failure_lock:
+                failures.append(True)
+
+    ts = [threading.Thread(target=deliver, args=(mode,)) for mode in notify_function]
+    for worker in ts:
+        worker.start()
+    for worker in ts:
+        worker.join()
+    if failures:
+        raise RuntimeError('通知发送失败，请检查渠道配置、接收者权限及服务网络')
 
 
 def main():

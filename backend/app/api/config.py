@@ -4,6 +4,7 @@
 系统配置 API
 """
 
+import asyncio
 import json
 from json import JSONDecodeError
 
@@ -90,7 +91,8 @@ async def test_notification(
 ):
     """测试发送通知。"""
     try:
-        notify.send(
+        await asyncio.to_thread(
+            notify.send,
             "12306 助手测试通知",
             "通知服务配置成功。这是一条由测试发送按钮触发的消息。",
             ignore_default_config=True,
