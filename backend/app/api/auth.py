@@ -22,7 +22,7 @@ from ..schemas.user import (
     QRCodeResponse, QRCodeStatusResponse, AuthSessionResponse, LoginQRCodeResponse
 )
 from ..schemas.common import ResponseBase
-from ..services.login_service import LoginService, QRCodeStatus
+from ..services.login_service import LoginService, LoginSession, QRCodeStatus
 
 router = APIRouter(prefix="/auth", tags=["认证"])
 
@@ -172,29 +172,65 @@ async def check_login_status(
 
     user = current_user
     
-    login_service = LoginService(str(user.id))
-    
-    # 检查会话是否有效
-    is_valid = False
-    if login_service.is_logged_in():
-        try:
-            is_valid = await login_service.check_login_status()
-        except Exception:
-            pass
-        finally:
+    # DB 是扫码挑战转存后的会话来源；本地 session_<id>.json 可能根本不存在。
+    # None 表示验证未完成，网络超时/上游异常不应覆盖最后已知的登录状态。
+    is_valid = None
+    railway_username = user.railway_username
+    login_service = None
+    try:
+        if not user.session_data:
+            is_valid = False
+        else:
+            session_data = json.loads(user.session_data)
+            if not isinstance(session_data, dict):
+                raise ValueError("Invalid stored session")
+            if "cookies" not in session_data:
+                # 与乘车人查询、调度器兼容旧版纯 cookies 字典。
+                session_data = {
+                    "cookies": session_data,
+                    "is_logged_in": user.is_logged_in,
+                    "username": user.railway_username or "",
+                }
+            if not isinstance(session_data.get("cookies"), dict):
+                raise ValueError("Invalid stored cookies")
+            stored_session = LoginSession.from_dict(session_data)
+            railway_username = stored_session.username or railway_username
+            login_service = LoginService(str(user.id))
+            login_service.session = stored_session
+            if not login_service.is_logged_in():
+                is_valid = False
+            else:
+                # LoginService.check_login_status 会将所有网络异常吞为 False。
+                # 复用客户端与端点，保留异常/异常响应与明确失效的区别。
+                client = await login_service.get_client()
+                response = await client.post(
+                    login_service.USER_INFO_URL, data={"_json_att": ""}
+                )
+                response.raise_for_status()
+                result = response.json()
+                if isinstance(result, dict):
+                    if result.get("status") is False:
+                        is_valid = False
+                    elif result.get("status") is True and "data" in result:
+                        is_valid = bool(result["data"])
+    except Exception:
+        # 不暴露上游响应、cookies 或存储内容；让调用方区分验证失败和已登出。
+        is_valid = None
+    finally:
+        if login_service is not None:
             await login_service.close()
-    
-    # 更新数据库状态
-    if user.is_logged_in != is_valid:
+
+    if is_valid is not None and user.is_logged_in != is_valid:
         user.is_logged_in = is_valid
         await db.commit()
-    
+
     return ResponseBase(
-        success=True,
+        success=is_valid is not None,
+        message="登录状态检查完成" if is_valid is not None else "登录状态暂未验证，请稍后重试",
         data=LoginStatusResponse(
-            is_logged_in=is_valid,
+            is_logged_in=is_valid if is_valid is not None else user.is_logged_in,
             username=user.username,
-            railway_username=login_service.get_username(),
+            railway_username=railway_username,
             login_time=user.login_time,
             expire_time=user.session_expire_time
         )

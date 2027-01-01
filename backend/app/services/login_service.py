@@ -139,7 +139,7 @@ class LoginService:
             self._client = httpx.AsyncClient(
                 headers=self.HEADERS,
                 timeout=30.0,
-                verify=False,
+                verify=True,
                 follow_redirects=True
             )
             if self.session.cookies:
