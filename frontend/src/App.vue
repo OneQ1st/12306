@@ -88,6 +88,7 @@
           </el-aside>
 
           <el-main>
+            <SessionMonitor v-if="userStore.isLoggedIn" :key="userStore.currentUser?.id" />
             <router-view />
           </el-main>
         </el-container>
@@ -102,6 +103,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Bell, Expand, Fold } from '@element-plus/icons-vue'
 import { useUserStore } from './stores/user'
 import zhCn from 'element-plus/dist/locale/zh-cn.mjs'
+import SessionMonitor from './components/SessionMonitor.vue'
 
 const route = useRoute()
 const router = useRouter()

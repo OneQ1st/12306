@@ -87,6 +87,13 @@ class TicketScheduler:
             self.scheduler.start()
             print("[调度] 调度器已启动")
             asyncio.create_task(self.reload_notification_config())
+            from ..services.session_monitor import run_checks, INTERVAL_SECONDS
+            self.scheduler.add_job(
+                run_checks, 'interval', seconds=INTERVAL_SECONDS,
+                id='session-validity-monitor', replace_existing=True,
+                next_run_time=datetime.now(self.scheduler.timezone),
+                coalesce=True, max_instances=1, misfire_grace_time=60,
+            )
 
     async def reload_notification_config(self):
         """重新加载通知配置。"""

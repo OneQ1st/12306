@@ -27,6 +27,16 @@ from ..services.login_service import LoginService, LoginSession, QRCodeStatus
 router = APIRouter(prefix="/auth", tags=["认证"])
 
 
+@router.get('/session-monitor')
+async def session_monitor_status(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Read persistent observations only; never trigger an upstream request."""
+    from ..services.session_monitor import get_state
+    return ResponseBase(success=True, data=await get_state(db, current_user))
+
+
 LOGIN_CHALLENGE_EXPIRE_SECONDS = 180
 _login_challenges: Dict[str, Dict[str, Any]] = {}
 
