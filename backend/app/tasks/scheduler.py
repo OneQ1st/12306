@@ -25,30 +25,10 @@ from ..services.login_service import LoginService
 from ..services.query_service import QueryService
 from ..services.order_service import OrderService, Passenger
 from ..utils import notify
-from ..ports.task_runtime import REVIEW_MARKER
 
 settings = get_settings()
 
-
-class SchedulerTaskRuntime:
-    """Public application adapter for an existing scheduler instance.
-
-    The use case owns the lifecycle boundary, so locked operations delegate
-    without reacquiring it. Existing public scheduler methods retain their
-    lock-owning semantics for recovery and execution-internal callers.
-    """
-
-    def __init__(self, scheduler: "TicketScheduler"):
-        self.scheduler = scheduler
-
-    def lifecycle_lock(self, task_id: int) -> asyncio.Lock:
-        return self.scheduler.lifecycle_lock(task_id)
-
-    async def start_locked(self, task_id: int) -> None:
-        await self.scheduler._start_task(task_id)
-
-    async def stop_locked(self, task_id: int) -> None:
-        await self.scheduler._stop_task(task_id)
+REVIEW_MARKER = "订单待人工核对"
 
 
 class TicketScheduler:

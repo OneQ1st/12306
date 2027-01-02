@@ -139,10 +139,3 @@ python build_app.py --skip-backend --target windows
 # 跳过前端构建（前端已构建时）
 python build_app.py --skip-frontend --target windows
 ```
-
-
-## 架构与依赖
-
-- [分层边界、依赖图、迁移说明及验证命令](docs/architecture.md)
-- [后端显式静态导入报告](docs/dependency-report.json)，通过 `python tools/dependency_report.py` 重新生成。
-- 新增任务应用用例及运行时接口、纯领域值对象和前端传输/认证生命周期边界；保留现有 HTTP 契约与数据库结构。

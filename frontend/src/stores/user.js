@@ -1,7 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import api from '../api'
-import { authStorage } from '../services/authStorage.js'
 
 export const useUserStore = defineStore('user', () => {
   const currentUser = ref(null)
@@ -18,16 +17,18 @@ export const useUserStore = defineStore('user', () => {
   // 监听 loginStatus 变化，持久化到 localStorage
   watch(loginStatus, (newStatus) => {
     if (currentUser.value && newStatus) {
-      authStorage.saveLoginStatus(currentUser.value.id, newStatus)
+      localStorage.setItem(`loginStatus_${currentUser.value.id}`, JSON.stringify(newStatus))
     }
   }, { deep: true })
 
   // 监听 currentUser 变化
   watch(currentUser, (newUser) => {
     if (newUser) {
-      authStorage.saveUser(newUser)
+      localStorage.setItem('currentUserId', newUser.id.toString())
+      localStorage.setItem('currentUser', JSON.stringify(newUser))
     } else {
-      authStorage.clearUser()
+      localStorage.removeItem('currentUserId')
+      localStorage.removeItem('currentUser')
     }
   }, { deep: true })
 
@@ -45,8 +46,9 @@ export const useUserStore = defineStore('user', () => {
       login_time: auth.user.login_time || null
     }
 
-    authStorage.saveUser(auth.user)
-    authStorage.saveLoginStatus(auth.user.id, loginStatus.value)
+    localStorage.setItem('currentUserId', auth.user.id.toString())
+    localStorage.setItem('currentUser', JSON.stringify(auth.user))
+    localStorage.setItem(`loginStatus_${auth.user.id}`, JSON.stringify(loginStatus.value))
   }
 
   const clearAuthSession = () => {
@@ -57,7 +59,11 @@ export const useUserStore = defineStore('user', () => {
     currentUser.value = null
     loginStatus.value = null
 
-    authStorage.clearUser(oldUserId)
+    if (oldUserId) {
+      localStorage.removeItem(`loginStatus_${oldUserId}`)
+    }
+    localStorage.removeItem('currentUserId')
+    localStorage.removeItem('currentUser')
   }
 
   async function logout() {
@@ -98,8 +104,9 @@ export const useUserStore = defineStore('user', () => {
           railway_username: res.data.railway_username,
           login_time: res.data.login_time || null
         }
-        authStorage.saveUser(res.data)
-        authStorage.saveLoginStatus(res.data.id, loginStatus.value)
+        localStorage.setItem('currentUserId', res.data.id.toString())
+        localStorage.setItem('currentUser', JSON.stringify(res.data))
+        localStorage.setItem(`loginStatus_${res.data.id}`, JSON.stringify(loginStatus.value))
         return
       }
     } catch (e) {

@@ -7,8 +7,6 @@ from unittest.mock import patch
 
 import httpx
 
-from backend.app.infrastructure.railway import endpoints
-
 from backend.app.services import session_recovery as recovery
 
 
@@ -51,9 +49,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         if self.options:
             self.assertIs(self.options['verify'], True)
             self.assertEqual(self.options['timeout'], 20)
-        self.assertLessEqual(sum(str(r.url) == endpoints.UAMTK_URL
+        self.assertLessEqual(sum(str(r.url) == recovery.LoginService.UAMTK_URL
                                  for r in self.requests), 1)
-        self.assertLessEqual(sum(str(r.url) == endpoints.UAMAUTHCLIENT_URL
+        self.assertLessEqual(sum(str(r.url) == recovery.LoginService.UAMAUTHCLIENT_URL
                                  for r in self.requests), 1)
         if observed.status != 'valid':
             self.assertIsNone(observed.session_data)
@@ -112,8 +110,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                            'RAIL_EXPIRATION': 'existing-exp'}.items():
             self.assertEqual(stored['cookies'][key], value)
         self.assertEqual([str(r.url) for r in self.requests], [
-            endpoints.USER_INFO_URL, endpoints.UAMTK_URL,
-            endpoints.UAMAUTHCLIENT_URL, endpoints.USER_INFO_URL])
+            recovery.LoginService.USER_INFO_URL, recovery.LoginService.UAMTK_URL,
+            recovery.LoginService.UAMAUTHCLIENT_URL, recovery.LoginService.USER_INFO_URL])
         self.assertEqual(parse_qs(self.requests[1].content.decode()), {'appid': ['otn']})
         self.assertEqual(parse_qs(self.requests[2].content.decode()), {'tk': ['new-ticket']})
         self.assertIn('passport=two', self.requests[2].headers['cookie'])

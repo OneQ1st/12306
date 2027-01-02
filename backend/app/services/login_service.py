@@ -18,7 +18,6 @@ from typing import Optional, Dict, Any, Tuple, Callable
 from dataclasses import dataclass, field
 import httpx
 
-from ..infrastructure.railway import endpoints
 from ..core.config import get_settings
 from ..utils.sm4 import sm4_encrypt_ecb_base64
 
@@ -73,23 +72,32 @@ class LoginService:
     """登录服务类（支持多用户）"""
     
     # API 端点
-    BASE_URL = endpoints.BASE_URL
-    PASSPORT_URL = endpoints.PASSPORT_URL
+    BASE_URL = "https://kyfw.12306.cn"
+    PASSPORT_URL = "https://kyfw.12306.cn/passport"
     
-    QR_CREATE_URL = endpoints.QR_CREATE_URL
-    QR_CHECK_URL = endpoints.QR_CHECK_URL
-    PASSWORD_CHECK_URL = endpoints.PASSWORD_CHECK_URL
-    PASSWORD_LOGIN_URL = endpoints.PASSWORD_LOGIN_URL
-    SLIDE_PASSCODE_URL = endpoints.SLIDE_PASSCODE_URL
-    SMS_CODE_URL = endpoints.SMS_CODE_URL
-    UAMTK_URL = endpoints.UAMTK_URL
-    UAMAUTHCLIENT_URL = endpoints.UAMAUTHCLIENT_URL
-    USER_INFO_URL = endpoints.USER_INFO_URL
+    QR_CREATE_URL = f"{PASSPORT_URL}/web/create-qr64"
+    QR_CHECK_URL = f"{PASSPORT_URL}/web/checkqr"
+    PASSWORD_CHECK_URL = f"{PASSPORT_URL}/web/checkLoginVerify"
+    PASSWORD_LOGIN_URL = f"{PASSPORT_URL}/web/login"
+    SLIDE_PASSCODE_URL = f"{PASSPORT_URL}/web/slide-passcode"
+    SMS_CODE_URL = f"{PASSPORT_URL}/web/getMessageCode"
+    UAMTK_URL = f"{PASSPORT_URL}/web/auth/uamtk"
+    UAMAUTHCLIENT_URL = f"{BASE_URL}/otn/uamauthclient"
+    USER_INFO_URL = f"{BASE_URL}/otn/index/initMy12306Api"
     
-    APP_ID = endpoints.APP_ID
+    APP_ID = "otn"
     SM4_KEY = "tiekeyuankp12306"
     
-    HEADERS = endpoints.HEADERS
+    HEADERS = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'Origin': 'https://kyfw.12306.cn',
+        'Referer': 'https://kyfw.12306.cn/otn/resources/login.html',
+        'X-Requested-With': 'XMLHttpRequest',
+    }
     
     # 用户会话存储（内存 + 文件持久化）
     _sessions: Dict[str, LoginSession] = {}

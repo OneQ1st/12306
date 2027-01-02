@@ -1,1 +1,0 @@
-"""Pure railway domain types."""

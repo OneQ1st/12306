@@ -13,8 +13,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
-
-from backend.app.infrastructure.railway import endpoints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
@@ -371,7 +369,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             result = await monitor.probe(json.dumps({'cookies': {'fixture_cookie': 'offline-value'}}))
         self.assertGreaterEqual(len(requests), 1)
         self.assertEqual(requests[0].method, 'POST')
-        self.assertEqual(str(requests[0].url), endpoints.USER_INFO_URL)
+        self.assertEqual(str(requests[0].url), monitor.LoginService.USER_INFO_URL)
         return result
 
     async def test_probe_delegates_and_preserves_observation_attributes(self):
@@ -391,7 +389,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
 
         def respond(request):
             paths.append(str(request.url))
-            if str(request.url) == endpoints.UAMTK_URL:
+            if str(request.url) == monitor.LoginService.UAMTK_URL:
                 return httpx.Response(200, json={'result_code': 1})
             return httpx.Response(302, headers={'location': '/otn/passport'})
 
@@ -400,7 +398,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Passport', observed.reason)
         self.assertIsNone(observed.session_data)
         self.assertFalse(observed.refreshed)
-        self.assertEqual(paths, [endpoints.USER_INFO_URL, endpoints.UAMTK_URL])
+        self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
 
     async def test_generic_html_is_unknown_not_invalid(self):
         status, _ = await self.exercise(lambda request: httpx.Response(
@@ -419,7 +417,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
 
         def respond(request):
             paths.append(str(request.url))
-            if str(request.url) == endpoints.UAMTK_URL:
+            if str(request.url) == monitor.LoginService.UAMTK_URL:
                 return httpx.Response(200, json={'result_code': '1'})
             return httpx.Response(200, json={'status': False})
 
@@ -427,7 +425,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed.status, 'invalid')
         self.assertIsNone(observed.session_data)
         self.assertFalse(observed.refreshed)
-        self.assertEqual(paths, [endpoints.USER_INFO_URL, endpoints.UAMTK_URL])
+        self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
 
     async def test_otn_invalid_with_ambiguous_passport_response_is_unknown(self):
         for payload in ({}, {'status': False}, {'result_code': None},
@@ -437,7 +435,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
 
                 def respond(request):
                     paths.append(str(request.url))
-                    if str(request.url) == endpoints.UAMTK_URL:
+                    if str(request.url) == monitor.LoginService.UAMTK_URL:
                         return httpx.Response(200, json=payload)
                     return httpx.Response(200, json={'status': False})
 
@@ -445,7 +443,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(observed.status, 'unknown')
                 self.assertIsNone(observed.session_data)
                 self.assertFalse(observed.refreshed)
-                self.assertEqual(paths, [endpoints.USER_INFO_URL, endpoints.UAMTK_URL])
+                self.assertEqual(paths, [monitor.LoginService.USER_INFO_URL, monitor.LoginService.UAMTK_URL])
 
     async def test_nonempty_authenticated_json_is_valid(self):
         status, _ = await self.exercise(lambda request: httpx.Response(

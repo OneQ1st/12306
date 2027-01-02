@@ -6,9 +6,6 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 
 import App from './App.vue'
 import router from './router'
-import { useUserStore } from './stores/user'
-import { onUnauthorized } from './api'
-import { installAuthLifecycle } from './services/authLifecycle.js'
 
 const app = createApp(App)
 
@@ -17,12 +14,7 @@ for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
   app.component(key, component)
 }
 
-const pinia = createPinia()
-app.use(pinia)
-const disposeAuthLifecycle = installAuthLifecycle({
-  onUnauthorized, userStore: useUserStore(pinia), router
-})
-if (import.meta.hot) import.meta.hot.dispose(disposeAuthLifecycle)
+app.use(createPinia())
 app.use(router)
 app.use(ElementPlus, { locale: 'zh-cn' })
 

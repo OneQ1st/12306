@@ -16,7 +16,7 @@ from typing import Optional, List, Dict, Any, Tuple, Callable, Awaitable
 from datetime import datetime
 import httpx
 
-from ..domain.railway import TrainInfo
+from .query_service import TrainInfo
 
 
 @dataclass
