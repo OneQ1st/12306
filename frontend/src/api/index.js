@@ -1,103 +1,23 @@
 import axios from 'axios'
+import { runtimeConfig } from '../config/runtime.js'
+import { authStorage } from '../services/authStorage.js'
+import { createHttpClient } from '../services/httpClient.js'
 
-const ACCESS_TOKEN_KEY = 'accessToken'
-
-const getStoredAccessToken = () => {
-  if (typeof window === 'undefined') return ''
-  return localStorage.getItem(ACCESS_TOKEN_KEY) || ''
-}
-
-const setStoredAccessToken = (token) => {
-  if (typeof window === 'undefined') return
-  if (token) {
-    localStorage.setItem(ACCESS_TOKEN_KEY, token)
-  } else {
-    localStorage.removeItem(ACCESS_TOKEN_KEY)
-  }
-}
-
-// 根据环境确定API基础URL
-// 开发模式使用Vite代理，生产模式直接访问后端
-const getBaseURL = () => {
-  // 检查是否在Electron生产环境中
-  if (typeof window !== 'undefined' && window.electronAPI && !import.meta.env.DEV) {
-    // Electron生产模式：使用主进程传递的后端地址，避免端口冲突导致 404
-    const backendUrl = window.electronAPI.getBackendUrl?.()
-    return backendUrl || 'http://127.0.0.1:8000/api/v1'
-  }
-  // 开发模式或Web模式：使用相对路径（Vite代理）
-  return '/api/v1'
-}
-
-const normalizeWsBase = (url) => {
-  if (!url) return ''
-  if (url.startsWith('https://')) return url.replace('https://', 'wss://')
-  if (url.startsWith('http://')) return url.replace('http://', 'ws://')
-  if (url.startsWith('wss://') || url.startsWith('ws://')) return url
-  return url
-}
-
-const getTerminalLogsWsUrl = () => {
-  const token = getStoredAccessToken()
-
-  if (typeof window !== 'undefined' && window.electronAPI && !import.meta.env.DEV) {
-    const backendUrl = window.electronAPI.getBackendUrl?.() || 'http://127.0.0.1:8000/api/v1'
-    const wsUrl = `${normalizeWsBase(backendUrl)}/logs/ws/terminal`
-    return token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl
-  }
-
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const wsUrl = `${protocol}//${window.location.host}/api/v1/logs/ws/terminal`
-  return token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl
-}
-
-const request = axios.create({
-  baseURL: getBaseURL(),
-  timeout: 60000  // 增加到60秒，给后端更多处理时间
-})
-
-// 请求拦截器：自动注入访问令牌
-request.interceptors.request.use((config) => {
-  const token = getStoredAccessToken()
-  if (token) {
-    config.headers = config.headers || {}
-    config.headers.Authorization = `Bearer ${token}`
-  }
-  return config
-})
-
-// 响应拦截器
-request.interceptors.response.use(
-  response => response.data,
-  error => {
-    if (error.response?.status === 401) {
-      setStoredAccessToken('')
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('currentUserId')
-        localStorage.removeItem('currentUser')
-        if (window.location.hash !== '#/login') {
-          window.location.hash = '#/login'
-        }
-      }
-    }
-
-    const message = error.response?.data?.detail || error.message || '请求失败'
-    console.error('API Error:', message)
-    return Promise.reject(new Error(message))
-  }
-)
+// Compatibility facade: existing endpoint methods and unwrapped responses stay intact.
+const { request, onUnauthorized } = createHttpClient({ axios, runtime: runtimeConfig, authStorage })
+export { onUnauthorized }
 
 export default {
   setAccessToken(token) {
-    setStoredAccessToken(token)
+    authStorage.setAccessToken(token)
   },
 
   clearAccessToken() {
-    setStoredAccessToken('')
+    authStorage.clearAccessToken()
   },
 
   getAccessToken() {
-    return getStoredAccessToken()
+    return authStorage.getAccessToken()
   },
 
   // ========== 用户相关 ==========
@@ -106,17 +26,9 @@ export default {
     return request.get('/auth/me')
   },
 
-  // Monitor failures must not run the shared 401 handler or discard form state.
-  // This endpoint only reads the backend's cached session check result.
-  async getSessionMonitor({ signal } = {}) {
-    const token = getStoredAccessToken()
-    const response = await axios.get('/auth/session-monitor', {
-      baseURL: request.defaults.baseURL,
-      timeout: 15000,
-      signal,
-      headers: token ? { Authorization: `Bearer ${token}` } : {}
-    })
-    return response.data
+  // Only an HTTP 401 emits an auth event; cached invalid/unknown status is display-only.
+  getSessionMonitor({ signal } = {}) {
+    return request.get('/auth/session-monitor', { timeout: 15000, signal })
   },
 
   createLoginQRCode() {
@@ -194,5 +106,7 @@ export default {
     return request.post('/config/notification/test', data)
   },
 
-  getTerminalLogsWsUrl
+  getTerminalLogsWsUrl() {
+    return runtimeConfig.getTerminalLogsWsUrl(authStorage.getAccessToken())
+  }
 }

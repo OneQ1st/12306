@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .login_service import LoginService
+from ..infrastructure.railway import endpoints
 
 
 class Observation(tuple):
@@ -41,7 +41,7 @@ def _login_path(url):
 
 
 async def _verify(client):
-    response = await client.post(LoginService.USER_INFO_URL, data={'_json_att': ''})
+    response = await client.post(endpoints.USER_INFO_URL, data={'_json_att': ''})
     # A login redirect is explicit evidence, unlike arbitrary HTML or HTTP errors.
     if 300 <= response.status_code < 400:
         if _login_path(response.headers.get('location', '')):
@@ -104,7 +104,7 @@ async def inspect_session(raw) -> Observation:
             return Observation('unknown', '本地会话格式异常')
         metadata = data if 'cookies' in data else {}
         async with httpx.AsyncClient(
-            cookies=cookies, headers=LoginService.HEADERS,
+            cookies=cookies, headers=endpoints.HEADERS,
             verify=True, timeout=20, follow_redirects=False,
         ) as client:
             observed = await _verify(client)
@@ -114,8 +114,8 @@ async def inspect_session(raw) -> Observation:
             if observed.status != 'invalid':
                 return observed
 
-            passport = await client.post(LoginService.UAMTK_URL,
-                                         data={'appid': LoginService.APP_ID})
+            passport = await client.post(endpoints.UAMTK_URL,
+                                         data={'appid': endpoints.APP_ID})
             passport.raise_for_status()
             payload = passport.json()
             code = _code(payload)
@@ -127,7 +127,7 @@ async def inspect_session(raw) -> Observation:
             if not isinstance(ticket, str) or not ticket.strip():
                 return Observation('unknown', 'Passport 未返回有效业务票据')
 
-            exchange = await client.post(LoginService.UAMAUTHCLIENT_URL,
+            exchange = await client.post(endpoints.UAMAUTHCLIENT_URL,
                                          data={'tk': ticket})
             exchange.raise_for_status()
             exchanged = exchange.json()

@@ -5,7 +5,7 @@
 """
 
 import json
-from typing import Optional
+from typing import Awaitable, Optional
 from datetime import datetime, timedelta
 from fastapi import APIRouter, HTTPException, Query, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +20,8 @@ from ..schemas.task import (
     TaskLogResponse, TaskLogsResponse, TaskStatusEnum
 )
 from ..schemas.common import ResponseBase
-from ..tasks.scheduler import get_scheduler, REVIEW_MARKER
+from ..application.task_commands import TaskCommands, TaskCommandError
+from ..tasks.scheduler import get_scheduler, SchedulerTaskRuntime
 
 router = APIRouter(prefix="/tasks", tags=["任务"])
 
@@ -205,6 +206,19 @@ async def delete_task(
 
 # ==================== 任务控制 ====================
 
+def _get_task_commands(db: AsyncSession) -> TaskCommands:
+    # Resolve here to preserve existing get_scheduler overrides and test fixtures.
+    return TaskCommands(db, SchedulerTaskRuntime(get_scheduler()))
+
+
+async def _control_response(command: Awaitable[str]) -> ResponseBase:
+    try:
+        message = await command
+    except TaskCommandError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return ResponseBase(success=True, message=message)
+
+
 @router.post("/{task_id}/start", response_model=ResponseBase)
 async def start_task(
     task_id: int,
@@ -212,41 +226,7 @@ async def start_task(
     db: AsyncSession = Depends(get_db),
 ):
     """启动任务"""
-    scheduler = get_scheduler()
-    async with scheduler.lifecycle_lock(task_id):
-        task = await _get_owned_task(task_id, current_user.id, db)
-    
-        if task.status == TaskStatus.RUNNING:
-            raise HTTPException(status_code=400, detail="任务已在运行中")
-    
-        if task.status == TaskStatus.SUCCESS:
-            raise HTTPException(status_code=400, detail="任务已成功完成")
-    
-        if REVIEW_MARKER in (task.result_message or ""):
-            raise HTTPException(
-                status_code=409,
-                detail="订单待人工核对：请先在 12306 检查未完成订单；此任务保持暂停，勿重复提交",
-            )
-
-        # 更新状态
-        task.status = TaskStatus.RUNNING
-        task.started_at = datetime.utcnow() + timedelta(hours=8)
-        task.retry_count = 0
-    
-        # 添加日志
-        log = TaskLog(
-            task_id=task.id,
-            level="info",
-            message="任务已启动"
-        )
-        db.add(log)
-    
-        await db.commit()
-    
-        # 通知调度器启动任务
-        await scheduler._start_task(task_id)
-    
-        return ResponseBase(success=True, message="任务已启动")
+    return await _control_response(_get_task_commands(db).start(task_id, current_user.id))
 
 
 @router.post("/{task_id}/stop", response_model=ResponseBase)
@@ -256,30 +236,7 @@ async def stop_task(
     db: AsyncSession = Depends(get_db),
 ):
     """停止任务"""
-    scheduler = get_scheduler()
-    async with scheduler.lifecycle_lock(task_id):
-        task = await _get_owned_task(task_id, current_user.id, db)
-    
-        if task.status != TaskStatus.RUNNING:
-            raise HTTPException(status_code=400, detail="任务未在运行中")
-    
-        # 更新状态
-        task.status = TaskStatus.PAUSED
-    
-        # 添加日志
-        log = TaskLog(
-            task_id=task.id,
-            level="info",
-            message="任务已暂停"
-        )
-        db.add(log)
-    
-        await db.commit()
-    
-        # 通知调度器停止任务
-        await scheduler._stop_task(task_id)
-    
-        return ResponseBase(success=True, message="任务已暂停")
+    return await _control_response(_get_task_commands(db).stop(task_id, current_user.id))
 
 
 @router.post("/{task_id}/cancel", response_model=ResponseBase)
@@ -289,31 +246,7 @@ async def cancel_task(
     db: AsyncSession = Depends(get_db),
 ):
     """取消任务"""
-    scheduler = get_scheduler()
-    async with scheduler.lifecycle_lock(task_id):
-        task = await _get_owned_task(task_id, current_user.id, db)
-    
-        if task.status == TaskStatus.SUCCESS:
-            raise HTTPException(status_code=400, detail="已成功的任务无法取消")
-    
-        # 更新状态
-        task.status = TaskStatus.CANCELLED
-        task.finished_at = datetime.utcnow() + timedelta(hours=8)
-    
-        # 添加日志
-        log = TaskLog(
-            task_id=task.id,
-            level="warning",
-            message="任务已取消"
-        )
-        db.add(log)
-    
-        await db.commit()
-    
-        # 通知调度器停止任务
-        await scheduler._stop_task(task_id)
-    
-        return ResponseBase(success=True, message="任务已取消")
+    return await _control_response(_get_task_commands(db).cancel(task_id, current_user.id))
 
 
 # ==================== 任务日志 ====================

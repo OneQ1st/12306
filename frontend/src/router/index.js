@@ -1,4 +1,5 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
+import { authStorage } from '../services/authStorage.js'
 
 const routes = [
   {
@@ -57,7 +58,7 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  const token = localStorage.getItem('accessToken')
+  const token = authStorage.getAccessToken()
   const requiresAuth = to.meta.requiresAuth !== false
 
   if (requiresAuth && !token) {

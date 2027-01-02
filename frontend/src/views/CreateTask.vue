@@ -458,8 +458,8 @@ const queryTrainCodes = async () => {
     if (form.train_types && form.train_types.length > 0) params.train_types = form.train_types.join(',')
     
     const res = await api.queryTickets(params)
-    if (res.data) {
-       availableTrainCodes.value = res.data.map(t => t.train_code)
+    if (res.success && Array.isArray(res.trains)) {
+       availableTrainCodes.value = res.trains.map(t => t.train_code)
        ElMessage.success(`查询到 ${availableTrainCodes.value.length} 个符合条件的车次`)
     }
   } catch (error) {
