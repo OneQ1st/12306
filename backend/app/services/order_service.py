@@ -12,7 +12,7 @@ import time
 import asyncio
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Callable, Awaitable
 from datetime import datetime
 import httpx
 
@@ -86,6 +86,7 @@ class OrderResult:
     message: str = ""
     wait_time: int = -1
     wait_count: int = 0
+    needs_review: bool = False
 
 
 class OrderService:
@@ -124,6 +125,12 @@ class OrderService:
         self._client: Optional[httpx.AsyncClient] = None
         self._order_token: Optional[OrderToken] = None
         self._passengers: List[Passenger] = []
+        self._submission_started = False
+        self.before_submit: Optional[Callable[[], Awaitable[bool]]] = None
+
+    async def _allow_submission(self) -> bool:
+        return self.before_submit is None or await self.before_submit()
+
     
     async def get_client(self) -> httpx.AsyncClient:
         """获取异步 HTTP 客户端"""
@@ -131,7 +138,7 @@ class OrderService:
             self._client = httpx.AsyncClient(
                 headers=self.HEADERS,
                 timeout=30.0,
-                verify=False,
+                verify=True,
                 follow_redirects=True
             )
             if self._cookies:
@@ -167,8 +174,8 @@ class OrderService:
             )
             
             # 检查是否是登录页面重定向
-            if "login" in str(response.url) or "login.html" in str(response.url):
-                 return False, [], "用户登录已过期，请重新登录"
+            if response.url.path.rstrip('/') in ('/otn/passport', '/otn/login/init') or "login.html" in response.url.path:
+                return False, [], "12306 登录已失效，请返回“扫码登录”重新扫码并在 APP 确认，再添加乘车人"
 
             try:
                 data = response.json()
@@ -220,6 +227,9 @@ class OrderService:
         }
         
         try:
+            if not await self._allow_submission():
+                return False, "任务已暂停或停止"
+            self._submission_started = True
             response = await client.post(self.SUBMIT_ORDER_URL, data=data)
             
             if response.status_code != 200:
@@ -233,6 +243,8 @@ class OrderService:
             if result.get("status"):
                 return True, ""
             else:
+                if result.get("status") is False:
+                    self._submission_started = False  # 服务端明确拒绝了初始提交
                 messages = result.get("messages", ["未知错误"])
                 error_msg = messages[0] if messages else "未知错误"
                 return False, error_msg
@@ -513,6 +525,9 @@ class OrderService:
                 "REPEAT_SUBMIT_TOKEN": self._order_token.repeat_submit_token
             }
             
+            if not await self._allow_submission():
+                return False, "任务已暂停或停止"
+            self._submission_started = True
             response = await client.post(self.CONFIRM_ORDER_URL, data=data)
             result = response.json()
             
@@ -582,6 +597,33 @@ class OrderService:
     # ==================== 完整购票流程 ====================
     
     async def buy_ticket(
+        self,
+        train_info: TrainInfo,
+        secret_str: str,
+        passengers: List[Passenger] = None,
+        passenger_indices: List[int] = None,
+        seat_type: str = "O",
+        choose_seats: str = ""
+    ) -> OrderResult:
+        """保留调用方式；任何已提交但未取得订单号的结果均需人工核对。
+
+        CancelledError 继续传播，调度器在发请求前已持久化待核对标记。
+        """
+        self._submission_started = False
+        try:
+            result = await self._buy_ticket(
+                train_info, secret_str, passengers, passenger_indices, seat_type, choose_seats
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result = OrderResult(message=f"订单流程异常: {exc}")
+        if not result.success and self._submission_started:
+            result.needs_review = True
+            result.message = f"订单待人工核对，请在 12306 核对未完成订单后处理；{result.message}"
+        return result
+
+    async def _buy_ticket(
         self,
         train_info: TrainInfo,
         secret_str: str,

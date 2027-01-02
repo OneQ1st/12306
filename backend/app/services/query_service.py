@@ -10,6 +10,7 @@ import re
 import json
 import asyncio
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -200,7 +201,7 @@ class QueryService:
             self._client = httpx.AsyncClient(
                 headers=self.HEADERS,
                 timeout=15.0,
-                verify=False,
+                verify=True,
                 follow_redirects=True
             )
             if self._cookies:
@@ -272,12 +273,13 @@ class QueryService:
         
         # 验证日期
         try:
-            date_obj = datetime.strptime(train_date, "%Y-%m-%d")
-            today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+            date_obj = datetime.strptime(train_date, "%Y-%m-%d").date()
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
             if date_obj < today:
                 return [], "出发日期不能早于今天"
-            if date_obj > today + timedelta(days=15):
-                return [], "出发日期不能超过15天"
+            # 15 天预售期包含当天，最后一天是今天 + 14 天。
+            if date_obj > today + timedelta(days=14):
+                return [], "出发日期超出15天预售期（含当天）"
         except ValueError:
             return [], f"日期格式错误: {train_date}"
         
@@ -297,13 +299,28 @@ class QueryService:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             data = resp.json()
-        except httpx.RequestError as e:
-            return [], f"查询请求失败: {e}"
-        except json.JSONDecodeError:
-            return [], "解析响应失败"
+        except httpx.HTTPStatusError as e:
+            return [], f"查询服务 HTTP 异常: {e.response.status_code}"
+        except httpx.RequestError:
+            return [], "查询请求失败，请检查网络后重试"
+        except (json.JSONDecodeError, ValueError):
+            return [], "查询响应不是有效 JSON"
+
+        # 上游业务失败或结构改变必须透传为失败，不能伪装成零车次。
+        if not isinstance(data, dict):
+            return [], "查询响应结构异常"
+        if data.get("status") is not True:
+            return [], "12306 查询服务返回业务失败，请稍后重试"
+        payload = data.get("data")
+        if (not isinstance(payload, dict)
+                or not isinstance(payload.get("result"), list)
+                or not isinstance(payload.get("map", {}), dict)):
+            return [], "查询响应数据结构异常"
         
         # 解析结果
         trains = self._parse_response(data, train_date)
+        if payload["result"] and not trains:
+            return [], "查询车次数据解析失败，请检查上游接口格式"
         
         # 应用筛选条件
         trains = self._filter_trains(

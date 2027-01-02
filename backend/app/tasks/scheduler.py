@@ -28,6 +28,8 @@ from ..utils import notify
 
 settings = get_settings()
 
+REVIEW_MARKER = "订单待人工核对"
+
 
 class TicketScheduler:
     """抢票调度器"""
@@ -55,7 +57,7 @@ class TicketScheduler:
         }
         job_defaults = {
             'coalesce': True,
-            'max_instances': 3
+            'max_instances': 1
         }
         
         self.scheduler = AsyncIOScheduler(
@@ -66,8 +68,13 @@ class TicketScheduler:
         )
         
         # 活动任务追踪
-        self._active_tasks: Dict[int, bool] = {}  # task_id -> is_running
+        self._active_tasks: Dict[int, object] = {}  # task_id -> execution generation
         
+        self._task_locks: Dict[int, asyncio.Lock] = {}
+        # 生命周期控制与执行互斥分离：停止期间仍须能取消执行体。
+        self._lifecycle_locks: Dict[int, asyncio.Lock] = {}
+        self._running_tasks: Dict[int, asyncio.Task] = {}
+
         # 服务实例缓存
         self._login_services: Dict[str, LoginService] = {}
 
@@ -80,6 +87,13 @@ class TicketScheduler:
             self.scheduler.start()
             print("[调度] 调度器已启动")
             asyncio.create_task(self.reload_notification_config())
+            from ..services.session_monitor import run_checks, INTERVAL_SECONDS
+            self.scheduler.add_job(
+                run_checks, 'interval', seconds=INTERVAL_SECONDS,
+                id='session-validity-monitor', replace_existing=True,
+                next_run_time=datetime.now(self.scheduler.timezone),
+                coalesce=True, max_instances=1, misfire_grace_time=60,
+            )
 
     async def reload_notification_config(self):
         """重新加载通知配置。"""
@@ -138,12 +152,21 @@ class TicketScheduler:
                 await self.start_task(task.id)
 
     
+    def lifecycle_lock(self, task_id: int) -> asyncio.Lock:
+        """同一任务的 API 状态提交与调度器启停共用此控制边界。"""
+        return self._lifecycle_locks.setdefault(task_id, asyncio.Lock())
+
     async def start_task(self, task_id: int):
-        """启动抢票任务"""
+        async with self.lifecycle_lock(task_id):
+            await self._start_task(task_id)
+
+    async def _start_task(self, task_id: int):
+        """启动抢票任务；调用方须持有生命周期锁。"""
         if task_id in self._active_tasks:
             return
         
-        self._active_tasks[task_id] = True
+        token = object()
+        self._active_tasks[task_id] = token
         
         # 添加定时任务
         job_id = f"ticket_task_{task_id}"
@@ -155,10 +178,23 @@ class TicketScheduler:
             task = result.scalar_one_or_none()
             
             if not task:
-                del self._active_tasks[task_id]
+                self._active_tasks.pop(task_id, None)
                 return
             
+            if REVIEW_MARKER in (task.result_message or ""):
+                if task.status == TaskStatus.RUNNING:
+                    await db.execute(update(Task).where(
+                        Task.id == task_id, Task.status == TaskStatus.RUNNING
+                    ).values(status=TaskStatus.PAUSED))
+                    await db.commit()
+                self._active_tasks.pop(task_id, None)
+                return
+            if task.status != TaskStatus.RUNNING:
+                self._active_tasks.pop(task_id, None)
+                return
             interval = max(task.query_interval, settings.MIN_QUERY_INTERVAL)
+        if self._active_tasks.get(task_id) is not token:
+            return
         
         self.scheduler.add_job(
             self._run_ticket_task,
@@ -172,10 +208,17 @@ class TicketScheduler:
         print(f"[调度] 任务 {task_id} 已启动 (间隔: {interval}秒)")
         
         # 立即执行一次 (异步执行，避免阻塞 API)
-        asyncio.create_task(self._run_ticket_task(task_id))
+        handle = asyncio.create_task(self._run_ticket_task(task_id))
+        self._running_tasks[task_id] = handle
     
     async def stop_task(self, task_id: int):
-        """停止抢票任务"""
+        # 不屏蔽锁等待时的取消：外部 stop 持锁等待执行体退出时，
+        # 执行体可能正在这里等待同一把锁，必须允许 cancel 打断。
+        async with self.lifecycle_lock(task_id):
+            await self._stop_task(task_id)
+
+    async def _stop_task(self, task_id: int):
+        """停止抢票任务；调用方须持有生命周期锁。"""
         job_id = f"ticket_task_{task_id}"
         
         if task_id in self._active_tasks:
@@ -187,7 +230,36 @@ class TicketScheduler:
         except Exception:
             pass
     
+        handle = self._running_tasks.get(task_id)
+        if handle and handle is not asyncio.current_task() and not handle.done():
+            handle.cancel()
+            await asyncio.gather(handle, return_exceptions=True)
+        if handle and handle.done() and self._running_tasks.get(task_id) is handle:
+            self._running_tasks.pop(task_id, None)
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(Task).where(
+                Task.id == task_id, Task.status == TaskStatus.RUNNING
+            ).values(status=TaskStatus.PAUSED))
+            await db.commit()
+
     async def _run_ticket_task(self, task_id: int):
+        """定时触发与立即执行共用互斥锁，重叠触发直接合并。"""
+        token = self._active_tasks.get(task_id)
+        lock = self._task_locks.setdefault(task_id, asyncio.Lock())
+        if token is None or lock.locked():
+            return
+        async with lock:
+            if self._active_tasks.get(task_id) is not token:
+                return
+            handle = asyncio.current_task()
+            self._running_tasks[task_id] = handle
+            try:
+                await self._execute_ticket_task(task_id)
+            finally:
+                if self._running_tasks.get(task_id) is handle:
+                    self._running_tasks.pop(task_id, None)
+
+    async def _execute_ticket_task(self, task_id: int):
         """执行抢票任务"""
         if task_id not in self._active_tasks:
             return
@@ -207,11 +279,21 @@ class TicketScheduler:
                 await self.stop_task(task_id)
                 return
             
+            if REVIEW_MARKER in (task.result_message or ""):
+                await self._pause_for_review(db, task_id)
+                await self.stop_task(task_id)
+                return
+
             # 检查重试次数 (max_retry_count < 0 表示无限重试)
             if task.max_retry_count > 0 and task.retry_count >= task.max_retry_count:
-                task.status = TaskStatus.FAILED
-                task.result_message = "超过最大重试次数"
-                task.finished_at = datetime.utcnow() + timedelta(hours=8)
+                changed = await db.execute(update(Task).where(
+                    Task.id == task_id, Task.status == TaskStatus.RUNNING
+                ).values(status=TaskStatus.FAILED, result_message="超过最大重试次数",
+                         finished_at=datetime.utcnow() + timedelta(hours=8)))
+                await db.commit()
+                if not changed.rowcount:
+                    await self.stop_task(task_id)
+                    return
                 
                 await self._add_log(db, task_id, "error", "任务失败：超过最大重试次数")
                 self._send_notification(
@@ -233,8 +315,13 @@ class TicketScheduler:
             
             if not user or not user.session_data:
                 await self._add_log(db, task_id, "error", "用户未登录")
-                task.status = TaskStatus.FAILED
-                task.result_message = "用户未登录"
+                changed = await db.execute(update(Task).where(
+                    Task.id == task_id, Task.status == TaskStatus.RUNNING
+                ).values(status=TaskStatus.FAILED, result_message="用户未登录"))
+                await db.commit()
+                if not changed.rowcount:
+                    await self.stop_task(task_id)
+                    return
                 self._send_notification(
                     "12306 助手：抢票异常",
                     f"{self._task_summary(task)}\n原因: 用户未登录或会话丢失\n请重新登录后重启任务。",
@@ -254,16 +341,28 @@ class TicketScheduler:
             await self._add_log(db, task_id, "info", f"第 {task.retry_count} 次刷票...")
             await db.commit()
             
+            task_summary = self._task_summary(task)
             try:
                 success, order_id, message, extra_data = await self._query_and_order(
                     task, cookies, db
                 )
                 
+                await db.refresh(task)
+                if extra_data and extra_data.get("needs_review"):
+                    await self._pause_for_review(db, task_id, message)
+                    await self.stop_task(task_id)
+                    return
+                if task_id not in self._active_tasks or task.status != TaskStatus.RUNNING:
+                    return
                 if success:
-                    task.status = TaskStatus.SUCCESS
-                    task.order_id = order_id
-                    task.result_message = message
-                    task.finished_at = datetime.utcnow() + timedelta(hours=8)
+                    changed = await db.execute(update(Task).where(
+                        Task.id == task_id, Task.status == TaskStatus.RUNNING
+                    ).values(status=TaskStatus.SUCCESS, order_id=order_id,
+                             result_message=message,
+                             finished_at=datetime.utcnow() + timedelta(hours=8)))
+                    await db.commit()
+                    if not changed.rowcount:
+                        return
                     
                     await self._add_log(db, task_id, "success", f"抢票成功！订单号: {order_id}")
                     passenger_names = ", ".join(extra_data.get("passenger_names", [])) if extra_data else ""
@@ -286,9 +385,11 @@ class TicketScheduler:
                     
                     # 检查是否因为未登录导致失败
                     if "未登录" in message or "登录已过期" in message:
-                        task.status = TaskStatus.FAILED
-                        task.result_message = message
-                        task.finished_at = datetime.utcnow() + timedelta(hours=8)
+                        await db.execute(update(Task).where(
+                            Task.id == task_id, Task.status == TaskStatus.RUNNING
+                        ).values(status=TaskStatus.FAILED, result_message=message,
+                                 finished_at=datetime.utcnow() + timedelta(hours=8)))
+                        await db.commit()
                         await self._add_log(db, task_id, "error", f"任务停止: {message}")
                         self._send_notification(
                             "12306 助手：抢票异常",
@@ -298,14 +399,45 @@ class TicketScheduler:
                 
                 await db.commit()
                 
+            except asyncio.CancelledError:
+                await db.rollback()
+                await self._pause_for_review(db, task_id)
+                raise
             except Exception as e:
+                await db.rollback()
+                if await self._pause_for_review(db, task_id, str(e)):
+                    await self.stop_task(task_id)
+                    return
                 await self._add_log(db, task_id, "error", f"执行异常: {str(e)}")
                 self._send_notification(
                     "12306 助手：任务执行异常",
-                    f"{self._task_summary(task)}\n异常: {str(e)}",
+                    f"{task_summary}\n异常: {str(e)}",
                 )
                 await db.commit()
     
+    async def _pause_for_review(self, db, task_id, detail=""):
+        # 标记在发请求之前提交；即使进程被终止，重启也不会再次下单。
+        result = await db.execute(select(Task.result_message).where(Task.id == task_id))
+        message = result.scalar_one_or_none() or ""
+        if REVIEW_MARKER not in message:
+            return False
+        values = {"result_message": f"{REVIEW_MARKER}，请先在 12306 检查未完成订单；{detail}"}
+        await db.execute(update(Task).where(
+            Task.id == task_id, Task.status == TaskStatus.RUNNING
+        ).values(status=TaskStatus.PAUSED))
+        await db.execute(update(Task).where(Task.id == task_id).values(**values))
+        await db.commit()
+        return True
+
+    async def _submission_checkpoint(self, db, task_id):
+        if task_id not in self._active_tasks:
+            return False
+        result = await db.execute(update(Task).where(
+            Task.id == task_id, Task.status == TaskStatus.RUNNING
+        ).values(result_message=f"{REVIEW_MARKER}：提交进行中，异常中断后请先核对订单"))
+        await db.commit()
+        return bool(result.rowcount) and task_id in self._active_tasks
+
     async def _query_and_order(
         self,
         task: Task,
@@ -369,6 +501,8 @@ class TicketScheduler:
                 has_ticket_for_train = False
                 
                 for seat_type in seat_types:
+                    if task.id not in self._active_tasks:
+                        return False, "", "任务已暂停或停止", None
                     # 检查该席别是否有票
                     seat_map = {
                         "9": ("商务座", train.business_seat),
@@ -408,6 +542,7 @@ class TicketScheduler:
                             await db.commit()
                             
                             order_service = OrderService(cookies)
+                            order_service.before_submit = lambda: self._submission_checkpoint(db, task.id)
                             
                             try:
                                 # 解析任务中保存的乘车人信息（用于匹配）
@@ -456,6 +591,13 @@ class TicketScheduler:
                                     seat_type=seat_type
                                 )
                                 
+                                if result.needs_review:
+                                    return False, "", result.message, {"needs_review": True}
+                                if not result.success:
+                                    await db.execute(update(Task).where(
+                                        Task.id == task.id, Task.status == TaskStatus.RUNNING
+                                    ).values(result_message=None))
+                                    await db.commit()
                                 if result.success:
                                     extra_data = {
                                         "train_code": train.train_code,

@@ -106,6 +106,19 @@ export default {
     return request.get('/auth/me')
   },
 
+  // Monitor failures must not run the shared 401 handler or discard form state.
+  // This endpoint only reads the backend's cached session check result.
+  async getSessionMonitor({ signal } = {}) {
+    const token = getStoredAccessToken()
+    const response = await axios.get('/auth/session-monitor', {
+      baseURL: request.defaults.baseURL,
+      timeout: 15000,
+      signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    })
+    return response.data
+  },
+
   createLoginQRCode() {
     return request.post('/auth/login/qrcode')
   },

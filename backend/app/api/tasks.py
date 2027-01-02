@@ -20,7 +20,7 @@ from ..schemas.task import (
     TaskLogResponse, TaskLogsResponse, TaskStatusEnum
 )
 from ..schemas.common import ResponseBase
-from ..tasks.scheduler import get_scheduler
+from ..tasks.scheduler import get_scheduler, REVIEW_MARKER
 
 router = APIRouter(prefix="/tasks", tags=["任务"])
 
@@ -161,11 +161,14 @@ async def update_task(
     if "passengers" in update_data:
         update_data["passengers"] = json.dumps(update_data["passengers"], ensure_ascii=False)
     
-    if "train_codes" in update_data and update_data["train_codes"]:
-        update_data["train_codes"] = ",".join(update_data["train_codes"])
-    if "train_types" in update_data and update_data["train_types"]:
-        update_data["train_types"] = ",".join(update_data["train_types"])
-    if "seat_types" in update_data and update_data["seat_types"]:
+    for field in ("train_codes", "train_types"):
+        if field in update_data:
+            values = update_data[field]
+            update_data[field] = ",".join(values) if values else None
+    if "seat_types" in update_data:
+        if update_data["seat_types"] is None:
+            raise HTTPException(status_code=400, detail="席别列表不能为 null")
+        # seat_types 是非 NULL 字符串列；空列表与创建接口保持一致，存为空字符串。
         update_data["seat_types"] = ",".join(update_data["seat_types"])
     
     for key, value in update_data.items():
@@ -209,34 +212,41 @@ async def start_task(
     db: AsyncSession = Depends(get_db),
 ):
     """启动任务"""
-    task = await _get_owned_task(task_id, current_user.id, db)
-    
-    if task.status == TaskStatus.RUNNING:
-        raise HTTPException(status_code=400, detail="任务已在运行中")
-    
-    if task.status == TaskStatus.SUCCESS:
-        raise HTTPException(status_code=400, detail="任务已成功完成")
-    
-    # 更新状态
-    task.status = TaskStatus.RUNNING
-    task.started_at = datetime.utcnow() + timedelta(hours=8)
-    task.retry_count = 0
-    
-    # 添加日志
-    log = TaskLog(
-        task_id=task.id,
-        level="info",
-        message="任务已启动"
-    )
-    db.add(log)
-    
-    await db.commit()
-    
-    # 通知调度器启动任务
     scheduler = get_scheduler()
-    await scheduler.start_task(task_id)
+    async with scheduler.lifecycle_lock(task_id):
+        task = await _get_owned_task(task_id, current_user.id, db)
     
-    return ResponseBase(success=True, message="任务已启动")
+        if task.status == TaskStatus.RUNNING:
+            raise HTTPException(status_code=400, detail="任务已在运行中")
+    
+        if task.status == TaskStatus.SUCCESS:
+            raise HTTPException(status_code=400, detail="任务已成功完成")
+    
+        if REVIEW_MARKER in (task.result_message or ""):
+            raise HTTPException(
+                status_code=409,
+                detail="订单待人工核对：请先在 12306 检查未完成订单；此任务保持暂停，勿重复提交",
+            )
+
+        # 更新状态
+        task.status = TaskStatus.RUNNING
+        task.started_at = datetime.utcnow() + timedelta(hours=8)
+        task.retry_count = 0
+    
+        # 添加日志
+        log = TaskLog(
+            task_id=task.id,
+            level="info",
+            message="任务已启动"
+        )
+        db.add(log)
+    
+        await db.commit()
+    
+        # 通知调度器启动任务
+        await scheduler._start_task(task_id)
+    
+        return ResponseBase(success=True, message="任务已启动")
 
 
 @router.post("/{task_id}/stop", response_model=ResponseBase)
@@ -246,29 +256,30 @@ async def stop_task(
     db: AsyncSession = Depends(get_db),
 ):
     """停止任务"""
-    task = await _get_owned_task(task_id, current_user.id, db)
-    
-    if task.status != TaskStatus.RUNNING:
-        raise HTTPException(status_code=400, detail="任务未在运行中")
-    
-    # 更新状态
-    task.status = TaskStatus.PAUSED
-    
-    # 添加日志
-    log = TaskLog(
-        task_id=task.id,
-        level="info",
-        message="任务已暂停"
-    )
-    db.add(log)
-    
-    await db.commit()
-    
-    # 通知调度器停止任务
     scheduler = get_scheduler()
-    await scheduler.stop_task(task_id)
+    async with scheduler.lifecycle_lock(task_id):
+        task = await _get_owned_task(task_id, current_user.id, db)
     
-    return ResponseBase(success=True, message="任务已暂停")
+        if task.status != TaskStatus.RUNNING:
+            raise HTTPException(status_code=400, detail="任务未在运行中")
+    
+        # 更新状态
+        task.status = TaskStatus.PAUSED
+    
+        # 添加日志
+        log = TaskLog(
+            task_id=task.id,
+            level="info",
+            message="任务已暂停"
+        )
+        db.add(log)
+    
+        await db.commit()
+    
+        # 通知调度器停止任务
+        await scheduler._stop_task(task_id)
+    
+        return ResponseBase(success=True, message="任务已暂停")
 
 
 @router.post("/{task_id}/cancel", response_model=ResponseBase)
@@ -278,30 +289,31 @@ async def cancel_task(
     db: AsyncSession = Depends(get_db),
 ):
     """取消任务"""
-    task = await _get_owned_task(task_id, current_user.id, db)
-    
-    if task.status == TaskStatus.SUCCESS:
-        raise HTTPException(status_code=400, detail="已成功的任务无法取消")
-    
-    # 更新状态
-    task.status = TaskStatus.CANCELLED
-    task.finished_at = datetime.utcnow() + timedelta(hours=8)
-    
-    # 添加日志
-    log = TaskLog(
-        task_id=task.id,
-        level="warning",
-        message="任务已取消"
-    )
-    db.add(log)
-    
-    await db.commit()
-    
-    # 通知调度器停止任务
     scheduler = get_scheduler()
-    await scheduler.stop_task(task_id)
+    async with scheduler.lifecycle_lock(task_id):
+        task = await _get_owned_task(task_id, current_user.id, db)
     
-    return ResponseBase(success=True, message="任务已取消")
+        if task.status == TaskStatus.SUCCESS:
+            raise HTTPException(status_code=400, detail="已成功的任务无法取消")
+    
+        # 更新状态
+        task.status = TaskStatus.CANCELLED
+        task.finished_at = datetime.utcnow() + timedelta(hours=8)
+    
+        # 添加日志
+        log = TaskLog(
+            task_id=task.id,
+            level="warning",
+            message="任务已取消"
+        )
+        db.add(log)
+    
+        await db.commit()
+    
+        # 通知调度器停止任务
+        await scheduler._stop_task(task_id)
+    
+        return ResponseBase(success=True, message="任务已取消")
 
 
 # ==================== 任务日志 ====================

@@ -143,6 +143,7 @@ const CHANNEL_DEFS = {
     'wecom_bot': { key: 'QYWX_KEY', enableKey: 'ENABLE_WECOM_BOT', name: '企微机器人' },
     'dingding': { key: 'DD_BOT_TOKEN', enableKey: 'ENABLE_DINGDING', name: '钉钉' },
     'feishu': { key: 'FSKEY', enableKey: 'ENABLE_FEISHU', name: '飞书' },
+    'telegram': { key: 'TG_BOT_TOKEN', enableKey: 'ENABLE_TELEGRAM', name: 'Telegram Bot' },
     'smtp': { key: 'SMTP_SERVER', enableKey: 'ENABLE_SMTP', name: '邮件 (SMTP)' },
     'pushplus': { key: 'PUSH_PLUS_TOKEN', enableKey: 'ENABLE_PUSHPLUS', name: 'PushPlus' },
     'serverj': { key: 'PUSH_KEY', enableKey: 'ENABLE_SERVERJ', name: 'Server酱' },
@@ -150,6 +151,11 @@ const CHANNEL_DEFS = {
 }
 
 const fieldDefinitions = {
+    'telegram': [
+        { key: 'TG_BOT_TOKEN', label: 'Bot Token', type: 'password', placeholder: '填写 @BotFather 创建机器人后提供的 Token', help: '请先在 Telegram 中打开机器人并发送 /start，再发送测试消息。' },
+        { key: 'TG_USER_ID', label: '接收者 Chat ID', placeholder: '填写用户或群组的 Chat ID', help: '支持个人和群组 Chat ID；群组 ID 可为负数，请保留负号，并先将机器人加入群组。' },
+        { key: 'TG_API_HOST', label: 'Bot API 地址 (可选)', placeholder: '留空使用 https://api.telegram.org', help: '留空使用 Telegram 官方 API；自定义地址需使用 https://，末尾不要加 /，无需填写 /bot 或 Token。' },
+    ],
     'bark': [
         { key: 'BARK_PUSH', label: 'Bark Key / URL', placeholder: '形如 xxxx 或 https://...' },
         { key: 'BARK_SOUND', label: '铃声 (Sound)', placeholder: '例如: minuet' },
@@ -349,6 +355,7 @@ const getIcon = (type) => {
     switch(type) {
         case 'webhook': return LinkIcon
         case 'bark': return Iphone
+        case 'telegram':
         case 'dingding': return ChatLineRound
         case 'wecom_bot': 
         case 'wecom_app': return ChatDotRound
